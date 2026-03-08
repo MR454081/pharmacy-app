@@ -39,6 +39,7 @@ def init_db() -> None:
             phone TEXT,
             address TEXT,
             is_admin INTEGER NOT NULL DEFAULT 0,
+            wallet_balance REAL NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
         );
 
@@ -97,6 +98,16 @@ def init_db() -> None:
             UNIQUE(user_id, medicine_id),
             FOREIGN KEY (user_id) REFERENCES users(id),
             FOREIGN KEY (medicine_id) REFERENCES medicines(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS wallet_transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            amount REAL NOT NULL,
+            txn_type TEXT NOT NULL,
+            note TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id)
         );
         """
     )

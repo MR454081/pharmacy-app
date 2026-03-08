@@ -11,7 +11,7 @@ from functools import wraps
 
 import jwt
 import requests
-from flask import Flask, abort, flash, g, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, flash, g, jsonify, redirect, render_template, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
@@ -82,6 +82,21 @@ def ensure_db_migrations() -> None:
         db.execute("ALTER TABLE users ADD COLUMN last_login_ip TEXT")
     if "login_count" not in user_cols:
         db.execute("ALTER TABLE users ADD COLUMN login_count INTEGER DEFAULT 0")
+    if "wallet_balance" not in user_cols:
+        db.execute("ALTER TABLE users ADD COLUMN wallet_balance REAL DEFAULT 0")
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS wallet_transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            amount REAL NOT NULL,
+            txn_type TEXT NOT NULL,
+            note TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        )
+        """
+    )
     db.commit()
 
 
@@ -107,6 +122,27 @@ def record_user_login(user_id: int) -> None:
         (datetime.now(timezone.utc).isoformat(), request.remote_addr, user_id),
     )
     db.commit()
+
+
+def adjust_wallet_balance(user_id: int, amount: float, txn_type: str, note: str) -> bool:
+    db = get_db()
+    user = db.execute("SELECT wallet_balance FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not user:
+        return False
+    current = float(user["wallet_balance"] or 0.0)
+    new_balance = current + amount
+    if new_balance < 0:
+        return False
+    db.execute("UPDATE users SET wallet_balance = ? WHERE id = ?", (new_balance, user_id))
+    db.execute(
+        """
+        INSERT INTO wallet_transactions (user_id, amount, txn_type, note, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (user_id, amount, txn_type, note, datetime.now(timezone.utc).isoformat()),
+    )
+    db.commit()
+    return True
 
 
 def send_otp_to_session(purpose: str, email: str) -> str:
@@ -188,6 +224,7 @@ def serialize_user(user: sqlite3.Row) -> dict:
         "phone": user["phone"],
         "address": user["address"],
         "is_admin": bool(user["is_admin"]),
+        "wallet_balance": float(user["wallet_balance"] or 0.0),
     }
 
 
@@ -407,6 +444,63 @@ def create_payment_intent(provider: str, amount_inr: float) -> dict:
         except requests.RequestException:
             return {"ok": False, "error": "Razorpay network error"}
     return {"ok": False, "error": "Unsupported provider"}
+
+
+def create_stripe_checkout_session(amount_inr: float, success_url: str, cancel_url: str) -> dict:
+    secret = os.environ.get("STRIPE_SECRET_KEY")
+    if not secret:
+        return {"ok": False, "error": "Missing STRIPE_SECRET_KEY"}
+    amount_paise = max(1, int(round(amount_inr * 100)))
+    try:
+        resp = requests.post(
+            "https://api.stripe.com/v1/checkout/sessions",
+            headers={"Authorization": f"Bearer {secret}"},
+            data={
+                "mode": "payment",
+                "success_url": success_url,
+                "cancel_url": cancel_url,
+                "line_items[0][price_data][currency]": "inr",
+                "line_items[0][price_data][product_data][name]": "Healthcare Pharmacy Order",
+                "line_items[0][price_data][unit_amount]": str(amount_paise),
+                "line_items[0][quantity]": "1",
+            },
+            timeout=20,
+        )
+        data = resp.json()
+        if resp.status_code >= 400:
+            return {"ok": False, "error": data.get("error", {}).get("message", "Stripe Checkout error")}
+        return {
+            "ok": True,
+            "provider": "stripe",
+            "session_id": data.get("id"),
+            "checkout_url": data.get("url"),
+            "payment_reference": data.get("payment_intent"),
+        }
+    except requests.RequestException:
+        return {"ok": False, "error": "Stripe network error"}
+
+
+def verify_stripe_checkout_session(session_id: str) -> dict:
+    secret = os.environ.get("STRIPE_SECRET_KEY")
+    if not secret:
+        return {"ok": False, "error": "Missing STRIPE_SECRET_KEY"}
+    try:
+        resp = requests.get(
+            f"https://api.stripe.com/v1/checkout/sessions/{session_id}",
+            headers={"Authorization": f"Bearer {secret}"},
+            timeout=20,
+        )
+        data = resp.json()
+        if resp.status_code >= 400:
+            return {"ok": False, "error": data.get("error", {}).get("message", "Stripe verify error")}
+        return {
+            "ok": True,
+            "payment_status": data.get("payment_status", "unpaid"),
+            "payment_reference": data.get("payment_intent") or session_id,
+            "session_id": data.get("id", session_id),
+        }
+    except requests.RequestException:
+        return {"ok": False, "error": "Stripe network error"}
 
 
 def update_order_payment_status(payment_reference: str, provider: str, payment_status: str) -> int:
@@ -661,13 +755,31 @@ def checkout():
         flash("Your cart is empty.", "warning")
         return redirect(url_for("medicines"))
     user = current_user()
+    stripe_payment_reference = None
+    stripe_paid = False
+    if request.args.get("stripe_cancelled", "").strip():
+        flash("Stripe payment was cancelled.", "warning")
+    stripe_session_id = request.args.get("stripe_session_id", "").strip()
+    if stripe_session_id:
+        verification = verify_stripe_checkout_session(stripe_session_id)
+        if verification.get("ok") and verification.get("payment_status") == "paid":
+            stripe_paid = True
+            stripe_payment_reference = verification.get("payment_reference")
+            session["stripe_paid_session_id"] = verification.get("session_id")
+            session["stripe_payment_reference"] = stripe_payment_reference
+            session.modified = True
+            flash("Stripe payment verified. You can place order now.", "success")
+        else:
+            flash(verification.get("error", "Stripe payment not verified."), "warning")
     if request.method == "POST":
         shipping_address = request.form.get("shipping_address", "").strip() or user["address"]
         payment_method = request.form.get("payment_method", "pay_on_delivery").strip().lower()
+        posted_payment_reference = request.form.get("payment_reference", "").strip()
+        posted_payment_status = request.form.get("payment_status", "").strip()
         if not shipping_address:
             flash("Shipping address is required.", "danger")
             return redirect(url_for("checkout"))
-        if payment_method not in {"pay_on_delivery", "upi"}:
+        if payment_method not in {"pay_on_delivery", "upi", "wallet", "stripe", "razorpay"}:
             payment_method = "pay_on_delivery"
         uploaded_filename = None
         uploaded_original_name = None
@@ -687,6 +799,37 @@ def checkout():
             if item["quantity"] > item["medicine"]["stock"]:
                 flash(f"Insufficient stock for {item['medicine']['name']}.", "danger")
                 return redirect(url_for("cart"))
+        payment_reference = "PAY_ON_DELIVERY"
+        payment_status = "Pending"
+        if payment_method == "upi":
+            payment_reference = "UPI_PENDING"
+        elif payment_method == "wallet":
+            latest_user = get_db().execute(
+                "SELECT wallet_balance FROM users WHERE id = ?", (user["id"],)
+            ).fetchone()
+            wallet_balance = float(latest_user["wallet_balance"] or 0.0)
+            if wallet_balance < total:
+                flash("Insufficient wallet balance. Please top up wallet.", "danger")
+                return redirect(url_for("wallet"))
+            payment_reference = f"WALLET_{uuid.uuid4().hex[:12].upper()}"
+            payment_status = "Paid"
+        elif payment_method in {"stripe", "razorpay"}:
+            if payment_method == "stripe":
+                if session.get("stripe_paid_session_id") and session.get("stripe_payment_reference"):
+                    payment_reference = str(session.get("stripe_payment_reference"))
+                    payment_status = "Paid"
+                else:
+                    flash("Please complete Stripe checkout first.", "warning")
+                    return redirect(url_for("checkout"))
+            else:
+                if posted_payment_reference:
+                    payment_reference = posted_payment_reference
+                if posted_payment_status.lower() == "paid":
+                    payment_status = "Paid"
+                else:
+                    flash("Please complete Razorpay payment first.", "warning")
+                    return redirect(url_for("checkout"))
+
         order_id = create_order_for_user(
             user,
             shipping_address,
@@ -695,9 +838,15 @@ def checkout():
             uploaded_filename,
             uploaded_original_name,
             payment_method,
-            "PAY_ON_DELIVERY" if payment_method == "pay_on_delivery" else "UPI_PENDING",
-            "Pending",
+            payment_reference,
+            payment_status,
         )
+        if payment_method == "wallet":
+            adjust_wallet_balance(user["id"], -total, "DEBIT", f"Order #{order_id} payment")
+        if payment_method == "stripe":
+            session.pop("stripe_paid_session_id", None)
+            session.pop("stripe_payment_reference", None)
+            session.modified = True
         session.pop("cart", None)
         flash("Order placed successfully.", "success")
         return redirect(url_for("order_success", order_id=order_id))
@@ -715,6 +864,10 @@ def checkout():
         upi_id=upi_id,
         upi_name=upi_name,
         upi_link=upi_link,
+        stripe_publishable_key=os.environ.get("STRIPE_PUBLISHABLE_KEY", "").strip(),
+        razorpay_key_id=os.environ.get("RAZORPAY_KEY_ID", "").strip(),
+        stripe_paid=stripe_paid or bool(session.get("stripe_paid_session_id")),
+        stripe_payment_reference=stripe_payment_reference or session.get("stripe_payment_reference", ""),
     )
 
 
@@ -728,6 +881,82 @@ def order_success(order_id: int):
         return redirect(url_for("index"))
     items = db.execute("SELECT oi.quantity, oi.unit_price, m.name FROM order_items oi JOIN medicines m ON m.id = oi.medicine_id WHERE oi.order_id = ?", (order_id,)).fetchall()
     return render_template("order_success.html", order=order, items=items)
+
+
+@app.route("/orders")
+@login_required
+def customer_orders():
+    rows = get_db().execute(
+        """
+        SELECT id, total_amount, status, payment_provider, payment_status, created_at
+        FROM orders
+        WHERE user_id = ?
+        ORDER BY created_at DESC
+        """,
+        (session["user_id"],),
+    ).fetchall()
+    return render_template("orders.html", orders=rows)
+
+
+@app.route("/orders/<int:order_id>")
+@login_required
+def customer_order_detail(order_id: int):
+    db = get_db()
+    order = db.execute(
+        """
+        SELECT id, total_amount, status, payment_provider, payment_status, shipping_address, created_at
+        FROM orders
+        WHERE id = ? AND user_id = ?
+        """,
+        (order_id, session["user_id"]),
+    ).fetchone()
+    if not order:
+        flash("Order not found.", "warning")
+        return redirect(url_for("customer_orders"))
+    items = db.execute(
+        """
+        SELECT oi.quantity, oi.unit_price, m.name
+        FROM order_items oi
+        JOIN medicines m ON m.id = oi.medicine_id
+        WHERE oi.order_id = ?
+        """,
+        (order_id,),
+    ).fetchall()
+    return render_template("order_detail.html", order=order, items=items)
+
+
+@app.route("/wallet", methods=["GET", "POST"])
+@login_required
+def wallet():
+    user = current_user()
+    db = get_db()
+    if request.method == "POST":
+        try:
+            amount = float(request.form.get("amount", "0"))
+        except ValueError:
+            amount = 0.0
+        if amount <= 0:
+            flash("Enter a valid wallet top-up amount.", "danger")
+            return redirect(url_for("wallet"))
+        if adjust_wallet_balance(user["id"], amount, "CREDIT", "Wallet top-up"):
+            flash("Wallet topped up successfully.", "success")
+        else:
+            flash("Unable to top up wallet.", "danger")
+        return redirect(url_for("wallet"))
+
+    balance_row = db.execute("SELECT wallet_balance FROM users WHERE id = ?", (user["id"],)).fetchone()
+    balance = float(balance_row["wallet_balance"] or 0.0)
+    txns = db.execute(
+        """
+        SELECT amount, txn_type, note, created_at
+        FROM wallet_transactions
+        WHERE user_id = ?
+        ORDER BY created_at DESC
+        LIMIT 20
+        """,
+        (user["id"],),
+    ).fetchall()
+    return render_template("wallet.html", balance=balance, txns=txns)
 
 
 @app.route(ADMIN_ENTRY_PATH, methods=["GET", "POST"])
@@ -1131,6 +1360,23 @@ def api_create_payment_intent():
     return jsonify(result)
 
 
+@app.route("/api/payments/create-stripe-checkout-session", methods=["POST"])
+@api_login_required
+def api_create_stripe_checkout_session():
+    user = g.api_user
+    items, total, _ = api_cart_details(user["id"])
+    if not items:
+        return jsonify({"ok": False, "error": "Cart is empty"}), 400
+
+    base = request.host_url.rstrip("/")
+    success_url = f"{base}{url_for('checkout')}?stripe_session_id={{CHECKOUT_SESSION_ID}}"
+    cancel_url = f"{base}{url_for('checkout')}?stripe_cancelled=1"
+    result = create_stripe_checkout_session(total, success_url, cancel_url)
+    if not result.get("ok"):
+        return jsonify(result), 400
+    return jsonify(result)
+
+
 @app.route("/api/webhooks/stripe", methods=["POST"])
 def api_webhook_stripe():
     secret = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
@@ -1206,15 +1452,24 @@ def api_checkout():
     payment_status = str(data.get("payment_status", "Pending")).strip() or "Pending"
     if not shipping_address:
         return jsonify({"ok": False, "error": "shipping_address is required"}), 400
-    allowed_providers = {"pay_on_delivery", "stripe", "razorpay"}
+    allowed_providers = {"pay_on_delivery", "wallet", "stripe", "razorpay"}
     if payment_provider not in allowed_providers:
-        return jsonify({"ok": False, "error": "payment_provider must be pay_on_delivery, stripe, or razorpay"}), 400
+        return jsonify({"ok": False, "error": "payment_provider must be pay_on_delivery, wallet, stripe, or razorpay"}), 400
     if payment_provider in {"stripe", "razorpay"} and not payment_reference:
         return jsonify({"ok": False, "error": "payment_reference is required for online payments"}), 400
+    if payment_provider == "wallet":
+        wallet_row = get_db().execute("SELECT wallet_balance FROM users WHERE id = ?", (user["id"],)).fetchone()
+        wallet_balance = float(wallet_row["wallet_balance"] or 0.0)
+        if wallet_balance < total:
+            return jsonify({"ok": False, "error": "Insufficient wallet balance"}), 400
+        payment_reference = f"WALLET_{uuid.uuid4().hex[:12].upper()}"
+        payment_status = "Paid"
     for item in items:
         if item["quantity"] > item["medicine"]["stock"]:
             return jsonify({"ok": False, "error": f"Insufficient stock for {item['medicine']['name']}"}), 400
     order_id = create_order_for_user(user, shipping_address, items, total, payment_provider=payment_provider, payment_reference=payment_reference, payment_status=payment_status)
+    if payment_provider == "wallet":
+        adjust_wallet_balance(user["id"], -total, "DEBIT", f"Order #{order_id} payment")
     clear_api_cart(user["id"])
     return jsonify({"ok": True, "order_id": order_id, "total_amount": total})
 
@@ -1239,7 +1494,7 @@ def api_order_detail(order_id: int):
     return jsonify({"ok": True, "order": dict(order), "items": [dict(i) for i in items]})
 
 
-if __name__ == "__main__":
+def bootstrap_app() -> None:
     ensure_dirs()
     if not os.path.exists(DB_PATH):
         from init_db import init_db
@@ -1247,4 +1502,12 @@ if __name__ == "__main__":
         init_db()
     with app.app_context():
         ensure_db_migrations()
-    app.run(host="127.0.0.1", port=5000, debug=False)
+
+
+bootstrap_app()
+
+
+if __name__ == "__main__":
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host=host, port=port, debug=False)

@@ -71,7 +71,8 @@ healthcare_pharmacy/
 - `POST /api/cart/update` with JSON: `{"medicine_id": 1, "quantity": 3}`
 - `POST /api/cart/remove` with JSON: `{"medicine_id": 1}`
 - `POST /api/payments/create-intent` with JSON: `{"provider":"stripe"}` or `{"provider":"razorpay"}`
-- `POST /api/checkout` with JSON: `{"shipping_address": "...", "payment_provider":"cod|stripe|razorpay", "payment_reference":"..."}` (JWT required, non-Rx cart)
+- `POST /api/payments/create-stripe-checkout-session`
+- `POST /api/checkout` with JSON: `{"shipping_address": "...", "payment_provider":"pay_on_delivery|wallet|stripe|razorpay", "payment_reference":"..."}` (JWT required, non-Rx cart)
 - `GET /api/orders` (requires login)
 - `GET /api/orders/<id>` (requires login)
 
@@ -98,3 +99,30 @@ Run:
 3. `flutter run`
 
 If using Android emulator, API base URL is `http://10.0.2.2:5000` (configured in `mobile_app/lib/config.dart`).
+
+## Render Deployment (Free)
+Files added for Render:
+- `Procfile`
+- `render.yaml`
+- `runtime.txt`
+
+### One-time steps
+1. Push this project to GitHub.
+2. In Render, click `New +` -> `Web Service`.
+3. Connect your GitHub repo and select this project.
+4. Render should auto-detect:
+   - Build: `pip install -r requirements.txt`
+   - Start: `gunicorn app:app`
+5. Set environment variables in Render:
+   - `SECRET_KEY` (required)
+   - `JWT_SECRET` (required)
+   - `ADMIN_ENTRY_PATH` (optional, default `/secure-admin-portal-9x7`)
+   - `UPI_ID` / `UPI_NAME` (optional)
+   - `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY` (optional for Stripe)
+   - `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` (optional for Razorpay)
+   - `STRIPE_WEBHOOK_SECRET`, `RAZORPAY_WEBHOOK_SECRET` (optional for webhook validation)
+6. Deploy and open your Render URL.
+
+### Important note for free hosting
+- SQLite on Render free web service is ephemeral. Data can reset on redeploy/restart.
+- For persistent production data, use managed Postgres.
